@@ -1,3 +1,9 @@
+"""Ingestion pipeline that connects to a local folder, identifies each
+file's type by extension, and loads its content into LangChain
+``Document`` objects using the appropriate framework
+(TextLoader, CSVLoader, PDFMinerLoader, UnstructuredWordDocumentLoader).
+"""
+
 from pathlib import Path
 
 from langchain_community.document_loaders import (
