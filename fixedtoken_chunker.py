@@ -652,6 +652,7 @@ def chunk_documents(docs, chunk_size=CHUNK_SIZE_TOKENS, chunk_overlap=CHUNK_OVER
 
 
 if __name__ == "__main__":
+    import json
     from directory_loader import load_directory
 
     folder = r"C:\Users\mukhe\OneDrive\Desktop\Books"
@@ -663,6 +664,16 @@ if __name__ == "__main__":
     print(f"Chunk body:      <= {CHUNK_SIZE_TOKENS} tokens (markdown sections + tables respected)")
     print(f"Sub-chunk overlap: {CHUNK_OVERLAP_TOKENS} tokens (only within oversized non-table sections)")
     print(f"Context summary: 50-60 tokens (prepended)\n")
+
+    out_path = os.path.join(os.path.dirname(__file__), "chunks.jsonl")
+    with open(out_path, "w", encoding="utf-8") as f:
+        for i, chunk in enumerate(chunks):
+            f.write(json.dumps({
+                "chunk_index": i,
+                "page_content": chunk.page_content,
+                "metadata": chunk.metadata,
+            }, ensure_ascii=False) + "\n")
+    print(f"Saved {len(chunks)} chunks to {out_path}\n")
 
     for i, chunk in enumerate(chunks):
         print(f"--------- Chunk {i + 1} ---------")
