@@ -946,8 +946,37 @@ def build_parent_and_child_chunks(
     return parent_store, parents, children
 
 
+def save_chunks_to_jsonl(parents, children, root_dir=None):
+    """Persist parents and children to ``parent_chunks.jsonl`` and
+    ``child_chunks.jsonl`` under ``root_dir`` (defaults to the script's
+    directory). Returns ``(parent_path, child_path)``."""
+    import json as _json
+    base = root_dir or os.path.dirname(__file__)
+    parent_out = os.path.join(base, "parent_chunks.jsonl")
+    with open(parent_out, "w", encoding="utf-8") as f:
+        for i, p in enumerate(parents):
+            f.write(_json.dumps({
+                "chunk_index": i,
+                "parent_id": p.metadata.get("parent_id"),
+                "child_chunk_ids": p.metadata.get("child_chunk_ids", []),
+                "page_content": p.page_content,
+                "metadata": p.metadata,
+            }, ensure_ascii=False) + "\n")
+    child_out = os.path.join(base, "child_chunks.jsonl")
+    with open(child_out, "w", encoding="utf-8") as f:
+        for i, c in enumerate(children):
+            f.write(_json.dumps({
+                "chunk_index": i,
+                "chunk_id": c.metadata.get("chunk_id"),
+                "parent_id": c.metadata.get("parent_id"),
+                "child_index": c.metadata.get("child_index"),
+                "page_content": c.page_content,
+                "metadata": c.metadata,
+            }, ensure_ascii=False) + "\n")
+    return parent_out, child_out
+
+
 if __name__ == "__main__":
-    import json
     from directory_loader import load_directory
 
     folder = r"C:\Users\mukhe\OneDrive\Desktop\Books"
@@ -962,29 +991,8 @@ if __name__ == "__main__":
     print(f"Child overlap:      {CHILD_CHUNK_OVERLAP_TOKENS} tokens (within oversized sections of a parent)")
     print(f"Context preamble:   50-70 tokens (parent + child; prepended)\n")
 
-    parent_out = os.path.join(os.path.dirname(__file__), "parent_chunks.jsonl")
-    with open(parent_out, "w", encoding="utf-8") as f:
-        for i, p in enumerate(parents):
-            f.write(json.dumps({
-                "chunk_index": i,
-                "parent_id": p.metadata.get("parent_id"),
-                "child_chunk_ids": p.metadata.get("child_chunk_ids", []),
-                "page_content": p.page_content,
-                "metadata": p.metadata,
-            }, ensure_ascii=False) + "\n")
+    parent_out, child_out = save_chunks_to_jsonl(parents, children)
     print(f"Saved {len(parents)} parent chunks to {parent_out}")
-
-    child_out = os.path.join(os.path.dirname(__file__), "child_chunks.jsonl")
-    with open(child_out, "w", encoding="utf-8") as f:
-        for i, c in enumerate(children):
-            f.write(json.dumps({
-                "chunk_index": i,
-                "chunk_id": c.metadata.get("chunk_id"),
-                "parent_id": c.metadata.get("parent_id"),
-                "child_index": c.metadata.get("child_index"),
-                "page_content": c.page_content,
-                "metadata": c.metadata,
-            }, ensure_ascii=False) + "\n")
     print(f"Saved {len(children)} child chunks to {child_out}\n")
 
     for i, p in enumerate(parents):
