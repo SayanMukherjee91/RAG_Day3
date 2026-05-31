@@ -656,7 +656,7 @@ if __name__ == "__main__":
     from directory_loader import load_directory
 
     folder = r"C:\Users\mukhe\OneDrive\Desktop\Books"
-    docs = load_directory(folder)
+    docs = load_directory(folder, force_reload=True)
     chunks = chunk_documents(docs)
 
     print(f"\nInput documents: {len(docs)}")
