@@ -3,3 +3,10 @@ venv/
 __pycache__/
 *.pyc
 chunker_run.txt
+
+# Runtime / generated artifacts (regenerable from source via the pipeline)
+chroma_db/
+*.log
+.directory_loader_state.json
+parent_chunks.jsonl
+child_chunks.jsonl

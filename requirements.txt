@@ -1,0 +1,31 @@
+# --- Core LangChain stack ---
+langchain-core
+langchain-community
+langchain-openai
+langchain-chroma
+langchain-text-splitters
+
+# --- LLM / embeddings / tokenization ---
+openai
+tiktoken
+
+# --- Vector store ---
+chromadb
+
+# --- Re-ranking (cross-encoder; pulls in torch) ---
+sentence-transformers
+
+# --- Environment / config ---
+python-dotenv
+
+# --- Web UI ---
+streamlit
+
+# --- Document loader backends ---
+pdfminer.six            # PDFMinerLoader (.pdf)
+unstructured            # UnstructuredWordDocumentLoader (.docx/.doc)
+python-docx             # .docx parsing backend; DOCX image extraction
+
+# --- Image extraction + vision enrichment ---
+PyMuPDF                 # fitz: PDF text+image block extraction with positions
+Pillow                  # image geometry/format detection for DOCX + image files

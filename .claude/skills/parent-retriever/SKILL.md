@@ -1,11 +1,13 @@
 ---
 name: parent-retriever
-description: Generate a parent-document retriever script (retriever.py) that takes a query, runs MMR (Maximal Marginal Relevance) similarity search over the child-chunk embeddings in the Chroma testingsamples collection at chroma_db/, deduplicates the hits by parent_id, and resolves the top-K unique parent Documents from an InMemoryStore re-hydrated from parent_chunks.jsonl. Similarity search happens at the small (~500 token) child level for fine-grained matching; the returned chunks are the larger (<=1200 token) parents for richer context to the LLM. Invoke when the user wants to scaffold the retrieval / query-time half of a parent-child RAG pipeline.
+description: Generate a parent-document retriever script (retriever.py) that takes a query, runs MMR (Maximal Marginal Relevance) similarity search over the child-chunk embeddings in the Chroma testingsamples collection at chroma_db/, deduplicates the hits by parent_id, and resolves the top-K unique parent Documents from an InMemoryStore re-hydrated from parent_chunks.jsonl. Similarity search happens at the small (~500 token) child level for fine-grained matching; the returned chunks are the larger (<=1200 token) parents for richer context to the LLM. Vision-enriched image chunks are first-class retrieval units: an image child can be a hit and resolves to its own single-child parent, so figures/charts are retrieved just like text. Invoke when the user wants to scaffold the retrieval / query-time half of a parent-child RAG pipeline.
 ---
 
 # 1. Skill Name
 
 **parent-retriever** — scaffolds `retriever.py`, the query-time half of the parent-child RAG pipeline. Similarity search runs over the **child** embeddings (small, fine-grained matches via MMR for diversity); the returned chunks are the **parents** (larger, fuller context for the LLM). This is the standard "parent-document retriever" pattern.
+
+The script is **content-agnostic**: it works identically whether children are text, table partials, or Vision-enriched image blocks. An image child (carrying `is_image`/`image_*` metadata) competes in the same MMR pool and, when it wins, resolves to its own single-child parent — so a query about a chart or figure surfaces that image's description/OCR/data just like prose. No image-specific code is required.
 
 # 2. When to Use Skill
 
@@ -25,6 +27,7 @@ The user typically provides nothing — the script picks up the same defaults as
 - **MMR (Maximal Marginal Relevance) similarity search** over the child embeddings — balances relevance and diversity so the returned chunks aren't near-duplicates of each other
 - **Tunable MMR knobs** as module constants: `DEFAULT_K` (final unique parents), `DEFAULT_CHILDREN_K` (children fetched via MMR, oversampled for dedup headroom), `DEFAULT_FETCH_K` (candidate pool MMR diversifies from), `DEFAULT_LAMBDA` (0 = max diversity, 1 = pure relevance)
 - **Search-on-children, return-parents:** child hits are looked up to find their `parent_id`, deduped preserving MMR-ranked order, then resolved to parent Documents — the canonical parent-document-retriever pattern
+- **Multimodal-ready, no special-casing:** text, table, and image children share one collection and one MMR pool. An image hit resolves to its single-child image parent (whose body is the self-contained `[[IMAGE id=...]]` block); returned parents/children carry image metadata (`is_image`, `image_id`, `image_description`, `image_data`, `image_ocr_text`, …) so callers can flag, filter, or render figures distinctly
 - **Parent store re-hydrated on every call** from `parent_chunks.jsonl` into a `langchain_core.stores.InMemoryStore` keyed by `parent_id`. No long-running server needed; survives process restarts because the JSONL is on disk
 - **Returns `(parents, child_hits)`** so callers can introspect the underlying child matches alongside the parents — useful for debugging precision/recall
 - **CLI + library both work:** `python retriever.py "query"` for one-shot use, `python retriever.py` (no arg) prompts on stdin, or `from retriever import retrieve` for programmatic invocation
@@ -286,6 +289,9 @@ resp = client.chat.completions.create(
 | Child hit's `parent_id` not in `parent_chunks.jsonl` (stale JSONL) | That child is silently dropped during `mget`. If all hits drop, returns `[]` |
 | Fewer than `k` unique parents in the children pool | Returns whatever was found — could be 0, 1, or 2 instead of 3. Increase `DEFAULT_CHILDREN_K` / `DEFAULT_FETCH_K` to oversample more |
 | Multiple children sharing the same `parent_id` (common for sub-chunked parents) | Only the first occurrence in MMR order survives dedup; later occurrences are skipped — those children's signal still counts toward MMR diversity selection |
+| An image child is a top MMR hit | Resolves to its own single-child parent (`child_count=1`, `is_image=True`); the returned parent body is the `[[IMAGE id=...]]` block with Description / Context / Purpose / Data / OCR / Key Insights — ready to hand to the LLM |
+| Query targets a figure/chart but the value lives only in the chart | Retrieved iff the image chunk's Vision text (description/data table/OCR) embeds near the query. Ensure the image was enriched with a structured `Data:` table at chunk time; otherwise dense-only retrieval may miss numeric lookups |
+| Mix of text and image parents in the top-K | Returned in MMR-ranked order with no type preference; use a metadata filter (see Advanced Configuration) if you want image-only or text-only results |
 | `lambda_mult=1.0` | MMR degenerates to pure similarity; results may be near-duplicates if children cluster |
 | `lambda_mult=0.0` | Pure diversity; results may include weakly-related chunks. `0.5` is a sensible default |
 | Query is empty string | `embed_query("")` may return an embedding, but the search will be useless; `__main__` exits early with "No query provided." |
@@ -330,6 +336,20 @@ child_hits = vs.max_marginal_relevance_search(
 ```
 
 Chroma supports `$eq`, `$ne`, `$in`, `$nin`, `$and`, `$or` in the filter dict.
+
+**Filter by chunk type (image vs text).** Image children carry `is_image=True`; use it to scope retrieval:
+
+```python
+# Only image chunks (figure/chart search)
+child_hits = vs.max_marginal_relevance_search(query, k=children_k, fetch_k=fetch_k,
+                                               filter={"is_image": True})
+
+# Exclude images (text-only retrieval)
+child_hits = vs.max_marginal_relevance_search(query, k=children_k, fetch_k=fetch_k,
+                                               filter={"is_image": {"$ne": True}})
+```
+
+A small router (e.g. "does the query mention a chart/figure/diagram?") can flip between these to bias retrieval toward or away from images.
 
 **Use LangChain's `MultiVectorRetriever` directly** (gives you LCEL compatibility, callbacks, etc.):
 
@@ -388,6 +408,16 @@ pairs = [(query, p.page_content) for p in parents]
 scores = ce.predict(pairs)
 parents = [p for _, p in sorted(zip(scores, parents), key=lambda t: -t[0])]
 ```
+
+In this project that step already exists as `reranker.py` (scaffolded by the **cross-encoder-reranker** skill). The typical wiring retrieves a wider candidate pool, then narrows it:
+
+```python
+from reranker import rerank
+candidates, _ = retrieve(query, k=6)          # retrieve wide
+parents = rerank(query, candidates, top_n=2)   # cross-encoder narrows
+```
+
+Cross-encoder re-ranking is especially useful for image chunks: the dense bi-encoder may rank a figure's description loosely, but the cross-encoder re-scores the full image block (OCR + data table included) jointly against the query, often promoting the right figure to the top.
 
 **Stream the response to the LLM.** With parents in hand, send them as context to your model of choice (OpenAI, Anthropic, Voyage AI). The parents already include their own `[Context]` preamble describing what each chunk is about, which most LLMs use effectively without further prompt engineering.
 

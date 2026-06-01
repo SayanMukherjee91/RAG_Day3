@@ -55,11 +55,20 @@ tab_ask, tab_build = st.tabs(["Ask", "Build pipeline"])
 with tab_ask:
     with st.sidebar:
         st.header("Ask settings")
-        k = st.slider("Top-K parents", min_value=1, max_value=8, value=TOP_K)
+        k = st.slider(
+            "Candidate parents (MMR)", min_value=2, max_value=12, value=TOP_K,
+            help="Retrieved via MMR, then re-ranked by a cross-encoder.",
+        )
+        rerank_top_n = st.slider(
+            "Chunks kept after re-rank", min_value=1, max_value=4, value=2,
+            help="The most relevant chunks sent to the answer LLM.",
+        )
+        use_rerank = st.checkbox("Cross-encoder re-rank", value=True)
         show_children = st.checkbox("Show child hits", value=False)
         st.caption(
             "Sources are loaded from `parent_chunks.jsonl` and "
-            "`chroma_db/testingsamples` at query time."
+            "`chroma_db/testingsamples` at query time. Candidates are "
+            "re-ranked with `cross-encoder/ms-marco-MiniLM-L-6-v2`."
         )
 
     query = st.text_input(
@@ -70,9 +79,14 @@ with tab_ask:
     run = st.button("Search", type="primary", disabled=not query.strip())
 
     if run and query.strip():
-        with st.spinner("Retrieving + generating answer..."):
+        with st.spinner("Retrieving + re-ranking + generating answer..."):
             try:
-                result = answer(query.strip(), k=k)
+                result = answer(
+                    query.strip(),
+                    k=k,
+                    rerank_top_n=rerank_top_n,
+                    use_rerank=use_rerank,
+                )
             except Exception as e:
                 st.error(f"Error: {e}")
                 st.stop()
@@ -81,13 +95,20 @@ with tab_ask:
         st.markdown(result["answer"])
 
         parents = result["parents"]
-        st.subheader(f"Retrieved parent chunks ({len(parents)})")
+        n_cand = len(result.get("candidates", parents))
+        stage = "re-ranked" if result.get("reranked") else "top (no re-rank)"
+        st.subheader(f"Chunks sent to the LLM -- {stage} {len(parents)} of {n_cand}")
         if not parents:
             st.info("No relevant context was found in the knowledge base.")
         for i, p in enumerate(parents, 1):
             src = _src(p.metadata)
             section = _section(p.metadata)
+            score = p.metadata.get("rerank_score")
             title = f"#{i}  -  {src}"
+            if score is not None:
+                title = f"#{i}  -  [score {score:.2f}]  {src}"
+            if p.metadata.get("contains_image"):
+                title = "[image] " + title
             if section:
                 title += f"  ::  {section}"
             with st.expander(title, expanded=(i == 1)):
@@ -100,8 +121,8 @@ with tab_ask:
                 cols[1].metric("children", str(p.metadata.get("child_count", "?")))
                 cols[2].metric("length", f"{len(p.page_content)} chars")
                 cols[3].metric(
-                    "table",
-                    "yes" if p.metadata.get("contains_table") else "no",
+                    "rerank score",
+                    f"{score:.3f}" if score is not None else "n/a",
                 )
                 st.markdown("**Content:**")
                 st.text(p.page_content)
@@ -139,7 +160,12 @@ with tab_build:
     folder = st.text_input(
         "Source folder",
         value=DEFAULT_FOLDER,
-        help="Absolute path to a folder containing .txt / .csv / .pdf / .docx files",
+        help=(
+            "Absolute path to a folder containing .txt / .csv / .pdf / .docx "
+            "or image files. Embedded images in PDF/DOCX (and standalone "
+            "image files) are detected, described by a Vision LLM, and indexed "
+            "as their own atomic chunks."
+        ),
     )
 
     bcols = st.columns(2)

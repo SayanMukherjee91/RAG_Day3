@@ -60,6 +60,8 @@ from langchain_text_splitters import (
     RecursiveCharacterTextSplitter,
 )
 
+from vision_enrichment import IMAGE_BLOCK_RE, parse_image_block
+
 load_dotenv()
 
 CHUNK_SIZE_TOKENS = 1200
@@ -136,6 +138,25 @@ Write ONE preamble of strictly 50 to 70 tokens that covers, in this order:
 (b) what this smaller chunk is about,
 (c) how this smaller chunk relates to the parent chunk (its role,
     section, or position within the parent).
+
+Output only the preamble text in plain prose -- no labels, no bullet
+points, no quotes, no preamble before it."""
+
+IMAGE_CONTEXT_SYNTHESIS_PROMPT = """You write retrieval-time contextual
+preambles for an image embedded in a larger document.
+
+Parent document summary:
+{doc_summary}
+
+Image description: {image_description}
+Image purpose: {image_purpose}
+Image key insight: {image_key_insights}
+
+Write ONE preamble of strictly 50 to 70 tokens that covers, in this order:
+(a) the basic context of the parent document,
+(b) what this image shows or conveys,
+(c) how this image relates to the document (its role, section, or what it
+    illustrates within the document).
 
 Output only the preamble text in plain prose -- no labels, no bullet
 points, no quotes, no preamble before it."""
@@ -257,6 +278,51 @@ def _restore_code_blocks(text, code_blocks):
     for ph, original in code_blocks.items():
         text = text.replace(ph, original)
     return text
+
+
+def _mask_image_blocks(text):
+    """Replace each ``[[IMAGE id=...]]...[[/IMAGE]]`` block with a single-line
+    placeholder so the markdown header splitter cannot break a block apart.
+    Returns ``(masked_text, {placeholder: original_block})``."""
+    blocks = {}
+    counter = {"n": 0}
+
+    def _sub(match):
+        ph = f"__IMGBLOCK_{counter['n']}__"
+        counter["n"] += 1
+        blocks[ph] = match.group(0)
+        return ph
+
+    masked = IMAGE_BLOCK_RE.sub(_sub, text)
+    return masked, blocks
+
+
+def _restore_image_blocks(text, blocks):
+    for ph, original in blocks.items():
+        text = text.replace(ph, original)
+    return text
+
+
+def _make_image_doc(image_block, section_metadata, base_metadata, header_trail,
+                    is_section_continuation):
+    """Build the standalone, atomic Document for a single image block."""
+    image_id, fields = parse_image_block(image_block)
+    body = f"{header_trail}\n\n{image_block}".strip() if header_trail else image_block
+    metadata = {
+        **base_metadata,
+        **section_metadata,
+        "is_continuation": is_section_continuation,
+        "is_image": True,
+        "contains_image": True,
+        "image_id": image_id,
+        "image_description": fields.get("description", ""),
+        "image_context": fields.get("context", ""),
+        "image_purpose": fields.get("purpose", ""),
+        "image_data": fields.get("data_table", ""),
+        "image_ocr_text": fields.get("ocr_text", ""),
+        "image_key_insights": fields.get("key_insights", ""),
+    }
+    return Document(page_content=body, metadata=metadata)
 
 
 def _detect_tables(text):
@@ -496,6 +562,42 @@ def _placeholders_in(text, placeholder_to_enriched):
 
 def _section_to_chunks(section_text, section_metadata, base_metadata,
                        chunk_size, chunk_overlap, encoder, llm, doc_table_counter):
+    """Split a section into chunks, treating every image block as its own
+    atomic chunk. The section is segmented at image-block boundaries;
+    prose segments go through the full markdown + table aware pipeline,
+    and each image block becomes a single standalone Document."""
+    if not IMAGE_BLOCK_RE.search(section_text):
+        return _prose_section_to_chunks(
+            section_text, section_metadata, base_metadata,
+            chunk_size, chunk_overlap, encoder, llm, doc_table_counter)
+
+    header_trail = _header_trail(section_metadata, continued=False)
+    chunks = []
+    pos = 0
+    emitted = False
+    for match in IMAGE_BLOCK_RE.finditer(section_text):
+        prose = section_text[pos:match.start()].strip()
+        if prose:
+            chunks.extend(_prose_section_to_chunks(
+                prose, section_metadata, base_metadata,
+                chunk_size, chunk_overlap, encoder, llm, doc_table_counter))
+            emitted = True
+        chunks.append(_make_image_doc(
+            match.group(0), section_metadata, base_metadata, header_trail,
+            is_section_continuation=emitted))
+        emitted = True
+        pos = match.end()
+
+    tail = section_text[pos:].strip()
+    if tail:
+        chunks.extend(_prose_section_to_chunks(
+            tail, section_metadata, base_metadata,
+            chunk_size, chunk_overlap, encoder, llm, doc_table_counter))
+    return chunks
+
+
+def _prose_section_to_chunks(section_text, section_metadata, base_metadata,
+                             chunk_size, chunk_overlap, encoder, llm, doc_table_counter):
     header_trail = _header_trail(section_metadata, continued=False)
 
     masked_text, code_blocks = _mask_code_blocks(section_text)
@@ -640,14 +742,17 @@ def _section_to_chunks(section_text, section_metadata, base_metadata,
 
 
 def _split_document(doc, header_splitter, chunk_size, chunk_overlap, encoder, llm, doc_table_counter):
-    normalized_text = _normalize_numbered_headings(doc.page_content)
+    # Mask image blocks first so the header splitter never breaks one apart
+    # (e.g. if vision-generated prose happened to contain a leading '#').
+    masked_doc, image_blocks = _mask_image_blocks(doc.page_content)
+    normalized_text = _normalize_numbered_headings(masked_doc)
     sections = header_splitter.split_text(normalized_text)
     if not sections:
-        sections = [Document(page_content=doc.page_content, metadata={})]
+        sections = [Document(page_content=masked_doc, metadata={})]
     chunks = []
     for section in sections:
         chunks.extend(_section_to_chunks(
-            section_text=section.page_content,
+            section_text=_restore_image_blocks(section.page_content, image_blocks),
             section_metadata=section.metadata,
             base_metadata=doc.metadata,
             chunk_size=chunk_size,
@@ -672,6 +777,20 @@ def _summarize_chunk(llm, chunk_text):
 def _synthesize_context(llm, doc_summary, chunk_summary):
     prompt = CONTEXT_SYNTHESIS_PROMPT.format(
         doc_summary=doc_summary, chunk_summary=chunk_summary,
+    )
+    return llm.invoke(prompt).content.strip()
+
+
+def _synthesize_image_context(llm, doc_summary, image_metadata):
+    """Build the 50-70 token [Context] preamble for an image chunk: overall
+    document summary + what the image conveys + the image's relation to the
+    document. Driven by the Vision-LLM fields already on the chunk metadata,
+    so no extra chunk-summary call is needed."""
+    prompt = IMAGE_CONTEXT_SYNTHESIS_PROMPT.format(
+        doc_summary=doc_summary or "(none)",
+        image_description=image_metadata.get("image_description", "") or "(none)",
+        image_purpose=image_metadata.get("image_purpose", "") or "(none)",
+        image_key_insights=image_metadata.get("image_key_insights", "") or "(none)",
     )
     return llm.invoke(prompt).content.strip()
 
@@ -710,8 +829,15 @@ def chunk_documents(docs, chunk_size=CHUNK_SIZE_TOKENS, chunk_overlap=CHUNK_OVER
     for chunk in raw_chunks:
         source = chunk.metadata.get("source")
         doc_summary = doc_summary_by_source.get(source, "")
-        chunk_summary = _summarize_chunk(context_llm, chunk.page_content)
-        context = _synthesize_context(context_llm, doc_summary, chunk_summary)
+        if chunk.metadata.get("is_image"):
+            # Image chunks get an image-aware preamble (doc summary + what the
+            # image conveys + its relation to the document) from the Vision
+            # fields already on the metadata -- no separate chunk summary.
+            chunk_summary = chunk.metadata.get("image_description", "")
+            context = _synthesize_image_context(context_llm, doc_summary, chunk.metadata)
+        else:
+            chunk_summary = _summarize_chunk(context_llm, chunk.page_content)
+            context = _synthesize_context(context_llm, doc_summary, chunk_summary)
         new_content = f"[Context] {context}\n\n{chunk.page_content}"
         enriched_chunks.append(Document(
             page_content=new_content,
@@ -796,6 +922,17 @@ def _group_leaves_into_parents(leaves, encoder, parent_size):
         body = _strip_context_preamble(leaf.page_content)
         body_tokens = _count_tokens(body, encoder)
         key = (leaf.metadata.get("source"), _section_key(leaf.metadata))
+
+        # An image is an atomic unit: it always forms its own parent and is
+        # never merged with surrounding prose.
+        if leaf.metadata.get("is_image"):
+            if current:
+                groups.append(current)
+            groups.append([leaf])
+            current = []
+            current_tokens = 0
+            current_key = None
+            continue
 
         if not current:
             current = [leaf]
@@ -889,8 +1026,14 @@ def build_parent_and_child_chunks(
 
         merged_body = _merge_leaf_bodies(group)
         doc_summary = doc_summary_by_source.get(source, "")
-        parent_chunk_summary = _summarize_chunk(context_llm, merged_body)
-        parent_context = _synthesize_context(context_llm, doc_summary, parent_chunk_summary)
+        is_image_parent = len(group) == 1 and first.metadata.get("is_image")
+        if is_image_parent:
+            parent_chunk_summary = first.metadata.get("image_description", "")
+            parent_context = _synthesize_image_context(
+                context_llm, doc_summary, first.metadata)
+        else:
+            parent_chunk_summary = _summarize_chunk(context_llm, merged_body)
+            parent_context = _synthesize_context(context_llm, doc_summary, parent_chunk_summary)
         parent_content = f"[Context] {parent_context}\n\n{merged_body}"
 
         parent_id = str(uuid.uuid4())
@@ -903,11 +1046,18 @@ def build_parent_and_child_chunks(
             child_chunk_ids.append(chunk_id)
 
             leaf_body = _strip_context_preamble(leaf.page_content)
-            child_chunk_summary = leaf.metadata.get("chunk_summary") or \
-                _summarize_chunk(context_llm, leaf_body)
-            child_context = _synthesize_child_context(
-                context_llm, parent_context, child_chunk_summary,
-            )
+            if leaf.metadata.get("is_image"):
+                # Image child: relate the image directly to the overall
+                # document (doc summary + image content + relation), 50-70 tok.
+                child_chunk_summary = leaf.metadata.get("image_description", "")
+                child_context = _synthesize_image_context(
+                    context_llm, doc_summary, leaf.metadata)
+            else:
+                child_chunk_summary = leaf.metadata.get("chunk_summary") or \
+                    _summarize_chunk(context_llm, leaf_body)
+                child_context = _synthesize_child_context(
+                    context_llm, parent_context, child_chunk_summary,
+                )
             child_content = f"[Context] {child_context}\n\n{leaf_body}"
 
             child_metadata = {
@@ -938,6 +1088,15 @@ def build_parent_and_child_chunks(
                              if l.metadata.get("table_number") is not None]
             if table_numbers:
                 parent_metadata["table_numbers"] = sorted(set(table_numbers))
+
+        # An image leaf is its own parent; carry its image metadata up so
+        # retrieval/UI can flag the parent as an image chunk.
+        if len(group) == 1 and first.metadata.get("is_image"):
+            for k in ("is_image", "contains_image", "image_id",
+                      "image_description", "image_context", "image_purpose",
+                      "image_ocr_text", "image_key_insights"):
+                if first.metadata.get(k) is not None:
+                    parent_metadata[k] = first.metadata[k]
 
         parents.append(Document(page_content=parent_content, metadata=parent_metadata))
         children.extend(group_children)

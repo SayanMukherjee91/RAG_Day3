@@ -1,11 +1,17 @@
 from pathlib import Path
 
+from langchain_core.documents import Document
 from langchain_community.document_loaders import (
     CSVLoader,
     PDFMinerLoader,
     TextLoader,
     UnstructuredWordDocumentLoader,
 )
+
+from image_extractor import IMAGE_FILE_SUFFIXES
+from image_pipeline import has_image_support, prepare_text_with_images
+
+IMAGE_AWARE_SUFFIXES = {".pdf", ".docx", ".doc"} | IMAGE_FILE_SUFFIXES
 
 
 def load_document(file_path: str):
@@ -14,6 +20,21 @@ def load_document(file_path: str):
         raise FileNotFoundError(f"File not found: {file_path}")
 
     suffix = path.suffix.lower()
+
+    # Image-aware path: detect -> extract -> Vision-enrich, then return a
+    # single Document whose text has each image replaced by an image block.
+    if suffix in IMAGE_AWARE_SUFFIXES and has_image_support(str(path)):
+        prepared = prepare_text_with_images(str(path))
+        if prepared is not None:
+            text, image_meta = prepared
+            return [Document(page_content=text, metadata={
+                "source": str(path),
+                "has_images": image_meta["image_count"] > 0,
+                "image_count": image_meta["image_count"],
+                "image_ids": image_meta["image_ids"],
+            })]
+        if suffix in IMAGE_FILE_SUFFIXES:
+            return []
 
     if suffix == ".txt":
         loader = TextLoader(str(path), encoding="utf-8")

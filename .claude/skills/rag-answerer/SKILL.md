@@ -1,11 +1,13 @@
 ---
 name: rag-answerer
-description: Generate a final-step RAG answer script (rag_answer.py) that calls the parent-document retriever, formats the retrieved parent chunks as context with source + section headers, and sends them to GPT-4o (temperature=0) along with the user's query to produce a grounded natural-language answer with inline citations. Refuses cleanly when retrieval returns nothing or insufficient context. Invoke when the user wants to wire the retrieve+answer end-to-end on top of the parent-child RAG pipeline.
+description: Generate a final-step RAG answer script (rag_answer.py) that calls the parent-document retriever, formats the retrieved parent chunks as context with source + section headers, and sends them to GPT-4o (temperature=0) along with the user's query to produce a grounded natural-language answer with inline citations. Image chunks arrive as [[IMAGE id=...]] blocks (Description / Context / Purpose / Data table / OCR / Key Insights); the system prompt teaches the model to read them as figure descriptions, prefer the Data table for exact numbers, and cite them as (source.pdf, figure <image_id>). Refuses cleanly when retrieval returns nothing or insufficient context. Invoke when the user wants to wire the retrieve+answer end-to-end on top of the parent-child RAG pipeline.
 ---
 
 # 1. Skill Name
 
 **rag-answerer** — scaffolds `rag_answer.py`, the final stage of the parent-child RAG pipeline. It composes `retriever.py` (top-K parent chunks via MMR) with an LLM call (default `gpt-4o`, `temperature=0`) and returns a grounded answer with inline `(source.pdf, section)` citations.
+
+It is **multimodal-aware**: when a retrieved parent is an image chunk, its body is an `[[IMAGE id=...]] ... [[/IMAGE]]` block carrying the figure's Description / Context / Purpose / Data table / OCR Text / Key Insights. The system prompt explains this format, tells the model to prefer the **Data table** for exact figures, and to cite images as `(source.pdf, figure <image_id>)`. No image-specific code is needed — the block is plain text in `page_content`.
 
 # 2. When to Use Skill
 
@@ -27,6 +29,7 @@ The user typically provides nothing — defaults are baked in (`gpt-4o`, `k=3`, 
 - **Default model `gpt-4o`** at `temperature=0` for deterministic, grounded answers. One constant flip switches to `gpt-4o-mini` (cheap), `gpt-4.1` (newer), or a Claude / Voyage / local model via a `ChatOpenAI`/`ChatAnthropic` swap
 - **Context formatting preserves provenance:** each parent is wrapped with a `[source: file | section: h1 > h2 > h3]` header before its body, on top of the chunker's existing `[Context]` preamble. The LLM gets a dual-layer signal (retrieval-level + chunk-level) for accurate citations
 - **System prompt enforces grounding:** instructs the model to answer ONLY from the supplied context, cite source + section inline as `(source.pdf, section)`, and decline cleanly when the context is insufficient instead of hallucinating
+- **Image-block literacy:** the system prompt describes the `[[IMAGE id=...]]` block layout so the model treats it as a faithful figure description, pulls exact numbers from the block's `Data:` table rather than guessing from prose, and cites figures as `(source.pdf, figure <image_id>)`
 - **Graceful empty-retrieval handling:** if `retrieve(query)` returns no parents (empty Chroma collection, stale JSONL, no matches), returns a fixed *"No relevant context found"* string without an LLM call
 - **CLI + library both work:** `python rag_answer.py "query"` for one-shot; `python rag_answer.py` (no args) prompts on stdin; `from rag_answer import answer` for programmatic use
 - **Pretty-printed output:** shows the K retrieved parents with `source :: section` before the final answer block, so failures in either the retrieval or the generation stage are obvious from a single run
@@ -105,12 +108,20 @@ preamble summarising the source document and the chunk's role within
 it, followed by a header line giving the source filename and section
 header trail, followed by the chunk body.
 
+Some chunks describe an image (figure, chart, diagram, screenshot). Their
+body is an image block delimited by [[IMAGE id=...]] ... [[/IMAGE]] that
+contains the image's Description, Context, Purpose, a Data table of the
+image's underlying values, OCR Text, and Key Insights. Treat this block
+as a faithful description of a figure in the source document; for exact
+numbers prefer the values in its Data table.
+
 Rules:
 - Ground every factual claim in the provided chunks.
 - If the chunks do not contain enough information to answer, say so
   clearly rather than guessing.
 - Cite the source filename and section for the facts you use. Cite
-  inline as (source.pdf, section).
+  inline as (source.pdf, section). When the fact comes from an image
+  block, cite it as (source.pdf, figure <image_id>).
 - Be concise. Prefer plain prose. Use a short bulleted list only when
   the answer is naturally enumerative.
 """
@@ -231,6 +242,10 @@ for p in result["parents"]:
 | Fewer than K parents found | The LLM is given whatever was retrieved (1 or 2 parents); the system prompt's *"say so clearly"* rule covers the gap |
 | Query is empty | `__main__` exits with *"No query provided."*; programmatic callers can pass empty strings but should validate |
 | Retrieved parents contain table enrichment blocks | Treated as opaque text; the LLM is good at reading the `[Table N]\nSummary:\n...\nOriginal Table:\n` structure thanks to the chunker's enrichment format |
+| Retrieved parent is an image chunk | Its body is an `[[IMAGE id=...]]` block; the system prompt teaches the model to read it as a figure description and answer from its Description / Data table / OCR / Key Insights |
+| Question asks for an exact figure shown only in a chart | Answered from the image block's `Data:` table when present (e.g. "March 2024 → $68,000"); the prompt explicitly tells the model to prefer the Data table over prose for numbers |
+| Image chunk cited in the answer | Rendered as `(source.pdf, figure <image_id>)`; the `image_id` is visible inside the block (`Image ID: img_...`) so the model can quote it |
+| Image was enriched without a usable `Data:` table | The model falls back to Description/OCR/Key Insights; precise per-category numbers may be unavailable — re-enrich the image with a structured Data table at chunk time |
 | Retrieved parents reference different sources | The LLM cites each source separately; multi-source synthesis works out of the box |
 | Retrieved parents have no headers (e.g. cover sheet / Quick Facts) | The wrapper falls back to `[source: file]` (no section); the LLM still cites by filename |
 | `gpt-4o` rate-limit or network error | `llm.invoke` raises; wrap `answer()` in try/except in production paths |
@@ -310,6 +325,16 @@ SYSTEM_PROMPT = """... Return ONLY valid JSON of the form:
 ```
 
 Then parse the response with `json.loads(response.content)`.
+
+**Tune image / figure handling.** The image-block instructions live in `SYSTEM_PROMPT`. To make the model surface figures more explicitly, add a rule such as:
+
+```python
+SYSTEM_PROMPT = """... When an image block answers the question, begin with
+'According to the figure ...' and quote the relevant Data-table values
+verbatim before interpreting them. ..."""
+```
+
+To **down-weight** images (text-first answering), instruct the model to use image blocks only when no text chunk covers the fact — or filter them out at retrieval time via `{"is_image": {"$ne": True}}` (see the parent-retriever skill).
 
 **Add a follow-up / multi-turn mode.** Keep a running message list:
 

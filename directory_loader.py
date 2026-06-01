@@ -15,12 +15,16 @@ State tracking:
 import json
 from pathlib import Path
 
+from langchain_core.documents import Document
 from langchain_community.document_loaders import (
     CSVLoader,
     PDFMinerLoader,
     TextLoader,
     UnstructuredWordDocumentLoader,
 )
+
+from image_extractor import IMAGE_FILE_SUFFIXES
+from image_pipeline import has_image_support, prepare_text_with_images
 
 LOADER_REGISTRY = {
     ".txt": lambda p: TextLoader(p, encoding="utf-8"),
@@ -29,6 +33,9 @@ LOADER_REGISTRY = {
     ".docx": lambda p: UnstructuredWordDocumentLoader(p),
     ".doc": lambda p: UnstructuredWordDocumentLoader(p),
 }
+
+# Extensions whose images we extract + Vision-enrich before chunking.
+IMAGE_AWARE_SUFFIXES = {".pdf", ".docx", ".doc"} | IMAGE_FILE_SUFFIXES
 
 STATE_FILE = Path(__file__).resolve().parent / ".directory_loader_state.json"
 
@@ -39,6 +46,57 @@ def _loader_for(file_path: Path):
     if factory is None:
         return None
     return factory(str(file_path))
+
+
+def _is_supported(file_path: Path):
+    suffix = file_path.suffix.lower()
+    return suffix in LOADER_REGISTRY or suffix in IMAGE_FILE_SUFFIXES
+
+
+def _load_file(file_path: Path, vision_llm=None):
+    """Load one file into Document(s).
+
+    Image-aware types (.pdf/.docx/.doc and image files) are first run
+    through the detect -> extract -> Vision-enrich pipeline. If images are
+    found, their markers are replaced by self-contained image blocks and a
+    single Document carrying the enriched text is returned. If no images
+    are found, .pdf/.docx fall back to their normal text loader; standalone
+    image files with nothing extractable are skipped (empty list)."""
+    suffix = file_path.suffix.lower()
+
+    if suffix in IMAGE_AWARE_SUFFIXES and has_image_support(str(file_path)):
+        prepared = prepare_text_with_images(str(file_path), vision_llm=vision_llm)
+        if prepared is not None:
+            text, image_meta = prepared
+            metadata = {
+                "source": str(file_path),
+                "has_images": image_meta["image_count"] > 0,
+                "image_count": image_meta["image_count"],
+                "image_ids": image_meta["image_ids"],
+            }
+            return [Document(page_content=text, metadata=metadata)]
+        if suffix in IMAGE_FILE_SUFFIXES:
+            # An image file with no extractable image -> nothing to load.
+            return []
+
+    loader = _loader_for(file_path)
+    if loader is None:
+        return []
+    return loader.load()
+
+
+def _build_vision_llm():
+    """Construct the Vision LLM once for a load pass. Returns ``None`` if no
+    API key is configured -- image enrichment then surfaces its own error
+    only when an image is actually encountered."""
+    import os
+
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key or api_key.startswith("your-"):
+        return None
+    from langchain_openai import ChatOpenAI
+    from vision_enrichment import VISION_MODEL
+    return ChatOpenAI(model=VISION_MODEL, temperature=0)
 
 
 def _load_state():
@@ -78,14 +136,16 @@ def load_directory(folder_path: str, recursive: bool = True, force_reload: bool 
     n_unchanged = 0
     n_failed = 0
 
+    # Build the Vision LLM once and reuse it across every image-aware file.
+    vision_llm = _build_vision_llm()
+
     for file_path in folder.glob(pattern):
         if not file_path.is_file():
             continue
         if file_path.resolve() == STATE_FILE:
             continue
 
-        loader = _loader_for(file_path)
-        if loader is None:
+        if not _is_supported(file_path):
             print(f"[SKIP]   {file_path.name} (unsupported: {file_path.suffix})")
             continue
 
@@ -107,14 +167,16 @@ def load_directory(folder_path: str, recursive: bool = True, force_reload: bool 
 
         tag = "NEW    " if is_new else "UPDATED"
         try:
-            docs = loader.load()
+            docs = _load_file(file_path, vision_llm=vision_llm)
             new_docs.extend(docs)
             updated_seen[abs_path] = sig
             if is_new:
                 n_new += 1
             else:
                 n_updated += 1
-            print(f"[{tag}] {file_path.name} -> {type(loader).__name__} -> {len(docs)} doc(s)")
+            n_imgs = sum(d.metadata.get("image_count", 0) for d in docs)
+            extra = f", {n_imgs} image(s) enriched" if n_imgs else ""
+            print(f"[{tag}] {file_path.name} -> {len(docs)} doc(s){extra}")
         except Exception as e:
             n_failed += 1
             # Preserve prior signature so the next run still flags it as changed and retries.

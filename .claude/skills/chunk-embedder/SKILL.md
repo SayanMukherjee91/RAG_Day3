@@ -26,7 +26,7 @@ The user typically provides nothing — sensible defaults are baked into the scr
 - **OpenAI `text-embedding-3-small` by default** — 1536-dim, modern, cheap, no local model download
 - **Idempotent re-runs:** uses each child's `chunk_id` as the Chroma document ID; on re-run, already-embedded IDs are detected via `vectorstore.get(ids=...)` and skipped, so only net-new children are sent to the embedding API
 - **Optional `reset=True` mode:** deletes existing entries with matching IDs before re-embedding (useful when re-chunking the same source with different parameters)
-- **Metadata sanitization:** Chroma metadata only accepts `str`/`int`/`float`/`bool`. The script drops `None` values and JSON-encodes any list/dict it encounters, so the parent's table-related metadata (which can be missing on some children) never crashes the insert
+- **Metadata sanitization:** Chroma metadata only accepts `str`/`int`/`float`/`bool`. The script drops `None` values and JSON-encodes any list/dict it encounters, so table-related metadata (`table_numbers`, often missing on some children) and image-related metadata (`image_ids` list, plus scalar `is_image`/`image_id`/`image_description`/`image_data`/`image_ocr_text`/… carried by image chunks) never crash the insert
 - **`parent_id` preserved on every child:** untouched in metadata so a downstream `MultiVectorRetriever` (with the rebuilt parent store as docstore) can do parent-document lookup directly
 - **Persistent Chroma store:** uses `langchain_chroma.Chroma` with `persist_directory=./chroma_db/`. State survives process restarts; the SQLite + HNSW segment files are all `chroma_db/` needs to back up
 - **Configurable via module-level constants:** `CHILD_JSONL`, `CHROMA_DIR`, `COLLECTION`, `EMBEDDING_MODEL`
@@ -244,7 +244,8 @@ parents_for_query = retriever.invoke("alternating current vs direct current")
 | Re-run after adding new files via `directory-loader` + `parental-chunker` | New `chunk_id`s detected as missing; only the delta is embedded (API cost grows linearly with new content only) |
 | Re-run with `reset=True` | Matching IDs deleted, then all input re-embedded — useful for changing the embedding model or metadata schema (note: switching models on an existing collection causes a dimension mismatch — see *Advanced Configuration*) |
 | Metadata contains `None` | Silently dropped (Chroma rejects `None`) |
-| Metadata contains a list or dict (e.g. `table_numbers`) | JSON-encoded to a string before insert; can be re-parsed by callers |
+| Metadata contains a list or dict (e.g. `table_numbers`, `image_ids`) | JSON-encoded to a string before insert; can be re-parsed by callers |
+| Image chunk row (`is_image=True`, with `image_description` / `image_data` / `image_ocr_text` / etc.) | Embedded like any other child — the image block text is its `page_content`; scalar image fields stored as metadata; `image_ids` list JSON-encoded. No special handling required |
 | Switching embedding models on a non-empty collection | Dimension mismatch — Chroma raises on `add_documents`. Either delete `chroma_db/` and re-embed, or use a new collection name |
 | Empty `child_chunks.jsonl` | `Loaded 0 child chunks`; no API call; no insert; collection unchanged |
 | Chroma `persist_directory` doesn't exist | `Chroma(...)` creates it automatically (sqlite + segment dir) |
